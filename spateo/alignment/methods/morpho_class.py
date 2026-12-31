@@ -733,6 +733,8 @@ class Morpho_pairwise:
         self.Coff = self.nx.zeros(self.K, type_as=self.type_as)  # inducing variables coefficient
         self.SigmaDiag = self.nx.zeros((self.NA), type_as=self.type_as)  # Gaussian processes variance
         self.R = _identity(self.nx, self.D, self.type_as)  # rotation in rigid transformation
+        if self.guidance:
+            self.R_AI = _copy(self.nx, self.X_AI)
         self.nonrigid_flag = False  # indicate if to start nonrigid
         self.Dim = _data(self.nx, self.D, self.type_as)
         self.samples_s = self.nx.maximum(
@@ -859,7 +861,7 @@ class Morpho_pairwise:
             self.U = con_K(X=self.coordsA, Y=self.inducing_variables, beta=self.kernel_bandwidth)
             self.U_I = (
                 con_K(X=self.X_AI, Y=self.inducing_variables, beta=self.kernel_bandwidth)
-                if self.guidance_effect in ["nonrigid", "both"]
+                if self.guidance and self.guidance_effect in ("nonrigid", "both")
                 else None
             )
         elif self.kernel_type == "geodist":
@@ -1033,6 +1035,8 @@ class Morpho_pairwise:
         if self.init_transform:
             self.inlier_A = self.inlier_A @ self.init_R.T + self.init_t
             self.coordsA = self.coordsA @ self.init_R.T + self.init_t
+            if self.guidance:
+                self.X_AI = self.X_AI @ self.init_R.T + self.init_t
 
         # self.init_coordsA = self.nx.to_numpy(_copy(self.nx, self.coordsA))
         # self.init_coordsB = self.nx.to_numpy(_copy(self.nx, self.coordsB))
@@ -1278,20 +1282,19 @@ class Morpho_pairwise:
 
         UPXB_term = self.nx.dot(self.U.T, self.PXB_term)
 
-        # TODO: can we store these kernel multiple results? They are fixed
-        if self.guidance and ((self.guidance_effect == "nonrigid") or (self.guidance_effect == "both")):
-            self.SigmaInv += (self.sigma2 * self.guidance_weight * self.Sp / self.U_I.shape[0]) * self.nx.dot(
-                self.U_I.T, self.U_I
-            )
-            UPXB_term += (self.sigma2 * self.guidance_weight * self.Sp / self.U_I.shape[0]) * self.nx.dot(
-                self.U_I.T, self.X_BI - self.R_AI
-            )
+        # Apply landmarks to this solve without carrying their weight into the next batch.
+        system_matrix = self.SigmaInv
+        nonrigid_guidance = self.guidance and self.guidance_effect in ("nonrigid", "both")
+        if nonrigid_guidance:
+            weight = self.sigma2 * self.guidance_weight * self.Sp / self.U_I.shape[0]
+            system_matrix = self.SigmaInv + weight * self.nx.dot(self.U_I.T, self.U_I)
+            UPXB_term += weight * self.nx.dot(self.U_I.T, self.X_BI - self.R_AI)
 
-        Sigma = _pinv(self.nx)(self.SigmaInv)
+        Sigma = _pinv(self.nx)(system_matrix)
         self.Coff = self.nx.dot(Sigma, UPXB_term)
 
         self.VnA = self.nx.dot(self.U, self.Coff)
-        if self.guidance and ((self.guidance_effect == "nonrigid") or (self.guidance_effect == "both")):
+        if nonrigid_guidance:
             self.V_AI = self.nx.dot(self.U_I, self.Coff)
         self.SigmaDiag = self.sigma2 * self.nx.einsum(
             "ij->i", self.nx.einsum("ij,ji->ij", self.U, self.nx.dot(Sigma, self.U.T))
@@ -1324,13 +1327,18 @@ class Morpho_pairwise:
             source_sum = source_sum + landmark_weight * self.nx.sum(self.X_AI, axis=0)
             target_sum = target_sum + landmark_weight * self.nx.sum(landmark_targets, axis=0)
             mass = mass + landmark_weight * self.X_BI.shape[0]
-        if self.nn_init:
+        use_neighbors = self.nn_init and self.nn_init_weight != 0
+        if use_neighbors:
             inlier_mass = self.nx.sum(self.inlier_P)
+            if inlier_mass <= 0:
+                raise ValueError("Nearest neighbor guidance requires positive inlier weight.")
             nn_weight = self.sigma2 * self.nn_init_weight * self.Sp / inlier_mass
             source_sum = source_sum + nn_weight * self.nx.dot(self.inlier_P.T, self.inlier_A)
             target_sum = target_sum + nn_weight * self.nx.dot(self.inlier_P.T, self.inlier_B)
             mass = mass + nn_weight * inlier_mass
 
+        if mass <= 0:
+            raise ValueError("Rigid alignment requires positive total weight.")
         mu_XA = source_sum / mass
         mu_XB = target_sum / mass
         XA_hat = self.coordsA - mu_XA
@@ -1342,7 +1350,7 @@ class Morpho_pairwise:
 
         if rigid_guidance:
             A += landmark_weight * self.nx.dot((self.X_AI - mu_XA).T, landmark_targets - mu_XB).T
-        if self.nn_init:
+        if use_neighbors:
             A += nn_weight * self.nx.dot(((self.inlier_A - mu_XA) * self.inlier_P).T, self.inlier_B - mu_XB).T
 
         svdU, svdS, svdV = _linalg(self.nx).svd(A)
@@ -1366,7 +1374,7 @@ class Morpho_pairwise:
         if self.nn_init:
             self.inlier_R = self.nx.dot(self.inlier_A, self.R.T) + self.t
         if self.guidance:
-            self.R_AI = self.nx.dot(self.R_AI, self.R.T) + self.t
+            self.R_AI = self.nx.dot(self.X_AI, self.R.T) + self.t
 
     def _update_sigma2(
         self,
@@ -1411,6 +1419,8 @@ class Morpho_pairwise:
 
         coordsB = self.coordsB[self.batch_idx, :] if self.SVI_mode else self.coordsB
         mass = self.nx.sum(self.K_NA)
+        if mass <= 0:
+            raise ValueError("The final rigid fit requires positive correspondence mass.")
         mu_XnA = self.nx.dot(self.K_NA, self.coordsA) / mass
         mu_XnB = self.nx.dot(self.K_NB, coordsB) / mass
         XnABar = self.coordsA - mu_XnA
